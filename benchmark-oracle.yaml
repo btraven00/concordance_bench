@@ -9,13 +9,15 @@
 # doublets removed, smallest 21 cells). The next step is to read it from the input stage
 # (--rawdata_clusters_truth_num, the branch's head commit).
 #
-# Every module consumes every upstream output. Every PCA is centred only (brisc: scale false),
-# so the three differ by solver and precision, not by estimand. Every kNN module writes its
-# neighbours with both UMAP and SNN (Jaccard, pruned at 1/15) edge weights (--connectivities),
-# brisc also with its own SNN graph (native): 7 kNN variants, 3 x 7 x 3 = 63 pipelines.
-# Seeds: 3 at each PCA and kNN module that takes one (scanpy arpack and pynndescent, brisc),
-# 1 at the rapids ones (covariance eigh has none; rsc's kNN takes none), 5 at every Leiden:
-# 7 embeddings, 119 graphs, 1,785 clusterings, 15 to 45 per pipeline. Seeds are crossed.
+# Every module consumes every upstream output. Every PCA runs twice, on centred genes and on
+# genes also scaled to unit variance (--scale, ddof=1, no clipping: the three modules then give
+# the same scores), so within a slice the three differ by solver and precision, not by estimand.
+# Every kNN module writes its neighbours with both UMAP and SNN (Jaccard, pruned at 1/15) edge
+# weights (--connectivities), brisc also with its own SNN graph (native): 7 kNN variants,
+# 2 x 3 x 7 x 3 = 126 pipelines. Seeds: 3 at each PCA and kNN module that takes one (scanpy
+# arpack and pynndescent, brisc), 1 at the rapids ones (covariance eigh has none; rsc's kNN
+# takes none), 5 at every Leiden: 14 embeddings, 238 graphs, 3,570 clusterings, 15 to 45 per
+# pipeline. Seeds are crossed.
 # No filter needed: without one, a CPU host drops the rapids modules by itself (8 pipelines).
 # The rapids modules ask for 8 cores each although they use about one: that caps the jobs
 # sharing the one GPU at --cores / 8.
@@ -71,23 +73,25 @@ stages:
       - id: pc_scanpy
         name: "scanpy defaults: PCA (arpack)"
         software_environment: scanpy
-        repository: &scanpy {url: https://github.com/Hephaestus-Hammer/scanpy, commit: "df1ff1b", entrypoint: pca-prof}
+        # Hephaestus-Hammer/scanpy df1ff1b + a mandatory --scale (branch scaling-pca)
+        repository: &scanpy {url: https://github.com/btraven00/scanpy, commit: "c41084c", entrypoint: pca-prof}
         parameters:
-          - {solver: arpack, n_components: 50, dtype: float64, random_seed: [0, 1, 2]}
+          - {solver: arpack, n_components: 50, dtype: float64, scale: ["false", "true"], random_seed: [0, 1, 2]}
       - id: pc_rapids
         name: "rapids-singlecell PCA (covariance eigh, GPU)"
         software_environment: rapids
         requires_capabilities: [gpu]
-        repository: &rapids {url: https://github.com/Hephaestus-Hammer/rapids-singlecell, commit: "085ded9", entrypoint: pca-prof}
+        # Hephaestus-Hammer/rapids-singlecell 085ded9 + a mandatory --scale (branch scaling-pca)
+        repository: &rapids {url: https://github.com/btraven00/rapids-singlecell, commit: "b53a933", entrypoint: pca-prof}
         parameters:
-          - {solver: covariance-eigh, n_components: 50, dtype: float64, random_seed: 0}
+          - {solver: covariance-eigh, n_components: 50, dtype: float64, scale: ["false", "true"], random_seed: 0}
       - id: pc_brisc
-        name: "brisc PCA (centred, float32)"
+        name: "brisc PCA (float32)"
         software_environment: brisc
         # bench-0.8 head: --scale false is brisc >= 0.3.0's pca(scale=False); envs/brisc.yml has 0.3.0
         repository: &brisc {url: https://github.com/Hephaestus-Hammer/brisc, commit: "db47724", entrypoint: pca-prof}
         parameters:
-          - {n_components: 50, scale: "false", random_seed: [0, 1, 2]}
+          - {n_components: 50, scale: ["false", "true"], random_seed: [0, 1, 2]}
 
   - id: knn
     inputs: [embedding_tsv]

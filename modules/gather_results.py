@@ -8,6 +8,7 @@ Each clustering's truth file is the input node's, up its own path. One row per c
   dataset, pca, knn, cluster, pipeline         the lineage (analysis/load.py)
   knn_weights                                  the kNN module's --connectivities (native when not set);
                                                part of the pipeline's name when set: nn_x:snn
+  pca_scale                                    the PCA module's --scale; "true" adds :scaled to its name
   pca_seed, knn_seed, seed                     random_seed of the three jobs (seed: the clustering's)
   clusters                                     clusters found
   resolution, probes                           what the oracle search settled on and how many Leiden
@@ -90,10 +91,13 @@ def gather(cluster_paths):
         gpu = [c[2] for c in cost if np.isfinite(c[2])]
         resolution, probes = search_of(p.parent)
         weights = dict(knn.settings).get("connectivities")
+        scale = dict(pca.settings).get("scale")
         rows.append({
             "dataset": data.module, "pca": pca.module, "knn": knn.module, "cluster": clu.module,
             "knn_weights": weights or "native",
-            "pipeline": " > ".join((pca.module, knn.module + (f":{weights}" if weights else ""), clu.module)),
+            "pca_scale": scale,
+            "pipeline": " > ".join((pca.module + (":scaled" if scale == "true" else ""),
+                                    knn.module + (f":{weights}" if weights else ""), clu.module)),
             "pca_seed": dict(pca.seeds).get("random_seed"), "knn_seed": dict(knn.seeds).get("random_seed"),
             "seed": dict(clu.seeds).get("random_seed"), "clusters": int(c.max()) + 1,
             "resolution": resolution, "probes": probes,
