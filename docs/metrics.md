@@ -64,3 +64,14 @@ Against the annotation, a different number of clusters from annotated types
 keeps the ARI below 1 for every pipeline, so pipelines are compared with each
 other, not with 1. NMI (`normalized_mutual_info_score`) is reported alongside in
 the TSV.
+
+## Balanced ARI (bARI)
+
+`concordance.bari(truth, clusters)`, against the labels only (oracle slice: `bari_truth`).
+The ARI counts pairs of cells, so a label with 13,000 cells weighs (13,000 / 21)^2 times a
+label with 21: splitting the largest type costs far more than losing every rare one. The
+balanced ARI of Maan et al. 2024 (*Nat Biotechnol*, the `balanced-clustering` package)
+rescales each label's row of the contingency table to the mean label size, truncates to
+whole cells, and computes the ARI on that table, so every label weighs the same. Not
+symmetric (the labels are the rows). Written from the package's source; with equal label
+sizes it equals the ARI.

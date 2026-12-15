@@ -1,7 +1,7 @@
 # concordance-bench, oracle slice: scanpy, rapids-singlecell and brisc on Hao 50k, every Leiden
 # told the true number of clusters instead of a resolution.
 #
-# PCA and kNN are benchmark.yaml's modules at seed 0. The cluster stage is the omni-scrna
+# PCA and kNN are benchmark.yaml's modules. The cluster stage is the omni-scrna
 # modules' `cluster-with-oracle` entrypoint (branch cluster-with-oracle, the --n_clusters
 # commit): it bisects the resolution until Leiden gives --n_clusters, the same schedule in
 # every module (src/resolution_search.py), so pipelines compare at matched granularity.
@@ -9,11 +9,18 @@
 # doublets removed, smallest 21 cells). The next step is to read it from the input stage
 # (--rawdata_clusters_truth_num, the branch's head commit).
 #
-# Every module consumes every upstream output: 3 x 3 x 3 = 27 pipelines, 5 Leiden seeds each
-# (135 clusterings). Stability here is across Leiden seeds only (PCA and kNN stay at seed 0).
+# Every module consumes every upstream output. Every PCA is centred only (brisc: scale false),
+# so the three differ by solver and precision, not by estimand. Every kNN module writes its
+# neighbours with both UMAP and SNN (Jaccard, pruned at 1/15) edge weights (--connectivities),
+# brisc also with its own SNN graph (native): 7 kNN variants, 3 x 7 x 3 = 63 pipelines.
+# Seeds: 3 at each PCA and kNN module that takes one (scanpy arpack and pynndescent, brisc),
+# 1 at the rapids ones (covariance eigh has none; rsc's kNN takes none), 5 at every Leiden:
+# 7 embeddings, 119 graphs, 1,785 clusterings, 15 to 45 per pipeline. Seeds are crossed.
 # No filter needed: without one, a CPU host drops the rapids modules by itself (8 pipelines).
+# The rapids modules ask for 8 cores each although they use about one: that caps the jobs
+# sharing the one GPU at --cores / 8.
 #
-#   pixi run ob run benchmark-oracle.yaml --dirty --out-dir out-oracle --cores 8 [--with-capability gpu]
+#   pixi run ob run benchmark-oracle.yaml --dirty --out-dir out-oracle --cores 64 [--with-capability gpu]
 #   pixi run report-oracle
 id: concordance_bench_oracle
 name: concordance-bench oracle slice
@@ -66,7 +73,7 @@ stages:
         software_environment: scanpy
         repository: &scanpy {url: https://github.com/Hephaestus-Hammer/scanpy, commit: "df1ff1b", entrypoint: pca-prof}
         parameters:
-          - {solver: arpack, n_components: 50, dtype: float64, random_seed: 0}
+          - {solver: arpack, n_components: 50, dtype: float64, random_seed: [0, 1, 2]}
       - id: pc_rapids
         name: "rapids-singlecell PCA (covariance eigh, GPU)"
         software_environment: rapids
@@ -75,11 +82,12 @@ stages:
         parameters:
           - {solver: covariance-eigh, n_components: 50, dtype: float64, random_seed: 0}
       - id: pc_brisc
-        name: "brisc defaults: PCA (scaled, float32)"
+        name: "brisc PCA (centred, float32)"
         software_environment: brisc
-        repository: &brisc {url: https://github.com/Hephaestus-Hammer/brisc, commit: "9ad6b5c", entrypoint: pca-prof}
+        # bench-0.8 head: --scale false is brisc >= 0.3.0's pca(scale=False); envs/brisc.yml has 0.3.0
+        repository: &brisc {url: https://github.com/Hephaestus-Hammer/brisc, commit: "db47724", entrypoint: pca-prof}
         parameters:
-          - {n_components: 50, random_seed: 0}
+          - {n_components: 50, scale: "false", random_seed: [0, 1, 2]}
 
   - id: knn
     inputs: [embedding_tsv]
@@ -92,21 +100,21 @@ stages:
         software_environment: scanpy
         repository: {<<: *scanpy, entrypoint: knn-prof}
         parameters:
-          - {n_neighbors: 15, flavor: umap, random_seed: 0}
+          - {n_neighbors: 15, flavor: umap, connectivities: [umap, snn], random_seed: [0, 1, 2]}
       - id: nn_rapids
-        name: "rapids-singlecell kNN (cuVS brute force, GPU)"
+        name: "rapids-singlecell kNN (cuVS default, GPU)"
         software_environment: rapids
         requires_capabilities: [gpu]
         repository: {<<: *rapids, entrypoint: knn-prof}
         parameters:
-          - {n_neighbors: 15, flavor: rapids, random_seed: 0}
+          - {n_neighbors: 15, flavor: rapids, connectivities: [umap, snn], random_seed: 0}
       - id: nn_brisc
-        name: "brisc: kNN (IVF) + shared_neighbors"
+        name: "brisc: kNN (IVF); native = its own shared_neighbors graph"
         software_environment: brisc
         resources: {cores: 8, mem_mb: 16000}
         repository: {<<: *brisc, entrypoint: knn-prof}
         parameters:
-          - {n_neighbors: 15, random_seed: 0}
+          - {n_neighbors: 15, connectivities: [native, umap, snn], random_seed: [0, 1, 2]}
 
   # omni-scrna modules, not the forks: the forks have no cluster-with-oracle entrypoint.
   # No -prof entrypoint there either, so this stage's cost is Snakemake's performance.txt.
@@ -126,6 +134,7 @@ stages:
         name: "rapids-singlecell Leiden (GPU) at 30 clusters"
         software_environment: rapids
         requires_capabilities: [gpu]
+        resources: {cores: 8, mem_mb: 8000}
         repository: {url: https://github.com/omni-scrna/rapids-singlecell, commit: "b0fc2fd", entrypoint: cluster-with-oracle}
         parameters:
           - {method: rapids-leiden, n_clusters: 30, random_seed: [0, 1, 2, 3, 4]}

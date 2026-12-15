@@ -40,128 +40,278 @@ from figures import GRID, INK, INK_2, OMNICOL  # noqa: E402
 
 src = os.environ.get("ORACLE_RESULTS") or str(next(Path("../out-oracle").glob("results.*/results.tsv")))
 runs = pd.read_csv(src, sep="\t")
+if "knn_weights" not in runs:  # a results.tsv from before the kNN weights were a parameter
+    runs["knn_weights"] = "native"
+for c in ("peak_gpu_mb", "cost_source"):  # ... or from before the denet traces were read
+    if c not in runs:
+        runs[c] = np.nan if c == "peak_gpu_mb" else "snakemake/snakemake/snakemake"
 TARGET = 30  # n_clusters in benchmark-oracle.yaml
+ACC = {"ari": "ARI", "bari": "balanced ARI"}  # the two accuracies, each with its own fronts
 
-# one row per pipeline: accuracy and cost are medians over its Leiden seeds, stability the mean
-# pairwise ARI between them
+# one row per pipeline: accuracy and cost are medians over its runs (every combination of PCA, kNN
+# and Leiden seeds), stability the mean pairwise ARI between them
 g = runs.groupby("pipeline", sort=False)
-pipes = g.agg(pca=("pca", "first"), knn=("knn", "first"), cluster=("cluster", "first"), seeds=("seed", "nunique"),
-              accuracy=("ari_truth", "median"), acc_min=("ari_truth", "min"), acc_max=("ari_truth", "max"),
+pipes = g.agg(pca=("pca", "first"), knn=("knn", "first"), weights=("knn_weights", "first"), cluster=("cluster", "first"), runs=("seed", "size"),
+              ari=("ari_truth", "median"), ari_min=("ari_truth", "min"), ari_max=("ari_truth", "max"),
+              bari=("bari_truth", "median"), bari_min=("bari_truth", "min"), bari_max=("bari_truth", "max"),
               stability=("stability", "mean"), wall_s=("wall_s", "median"), cluster_s=("cluster_s", "median"),
-              peak_rss_mb=("peak_rss_mb", "max"), k_min=("clusters", "min"), k_max=("clusters", "max"),
-              resolution=("resolution", "median")).reset_index()
-# every seed gave the same partition: Leiden is not choosing anything (see the text below)
-pipes["frozen"] = pipes["stability"] > 1 - 1e-9
+              peak_rss_mb=("peak_rss_mb", "max"), peak_gpu_mb=("peak_gpu_mb", "max"), k_min=("clusters", "min"), k_max=("clusters", "max"),
+              resolution=("resolution", "median"), stability_leiden=("stability_leiden", "mean")).reset_index()
+# on every graph, every Leiden seed gave the same partition: Leiden is not choosing anything (see the text below)
+pipes["frozen"] = pipes["stability_leiden"] > 1 - 1e-9
+short = lambda m: m.split("_")[1]  # pc_scanpy -> scanpy  # noqa: E731
+# kNN weights in the name unless they are the module's own (native): scanpy > rapids·snn > brisc
+pipes["name"] = [f"{short(p)} > {short(k)}{'' if w == 'native' else '·' + w} > {short(c)}"
+                 for p, k, w, c in pipes[["pca", "knn", "weights", "cluster"]].to_numpy()]
+# one tool end to end, on the graph that tool builds by default (scanpy and rapids: UMAP weights; brisc: its own SNN)
+OWN_WEIGHTS = {"scanpy": "umap", "rapids": "umap", "brisc": "native"}
+pipes["pure"] = [len({short(p), short(k), short(c)}) == 1 and w in ("native", OWN_WEIGHTS[short(k)])
+                 for p, k, w, c in pipes[["pca", "knn", "weights", "cluster"]].to_numpy()]
+AXES = [("stability", True, "stability (ARI between runs) →  better"), ("wall_s", False, "better  ←  cost (wall seconds, log)")]
 
 
-def pareto(d, x, x_higher_is_better):
-    """Pipelines no other pipeline beats on both accuracy and x (at least as good on both, better on one)."""
-    a, v = d["accuracy"].to_numpy(), d[x].to_numpy() * (1 if x_higher_is_better else -1)
+def pareto(d, acc, x, x_higher_is_better):
+    """Pipelines of d no other one beats on both acc and x (at least as good on both, better on one)."""
+    a, v = d[acc].to_numpy(), d[x].to_numpy() * (1 if x_higher_is_better else -1)
     ok = ~d["frozen"].to_numpy()  # frozen pipelines neither sit on a front nor push others off it
     return np.array([ok[i] and not np.any(ok & (a >= a[i]) & (v >= v[i]) & ((a > a[i]) | (v > v[i]))) for i in range(len(d))])
 
 
-pipes["front_stability"] = pareto(pipes, "stability", True)
-pipes["front_cost"] = pareto(pipes, "wall_s", False)
-short = lambda m: m.split("_")[1]  # pc_scanpy -> scanpy  # noqa: E731
-pipes["name"] = [" > ".join(map(short, r)) for r in pipes[["pca", "knn", "cluster"]].to_numpy()]
+COLOUR = dict(zip(["scanpy", "rapids", "brisc"], OMNICOL))  # by Leiden module
+MARKER = {"scanpy": "o", "rapids": "s", "brisc": "^"}       # by kNN module
+
+
+def fronts(d, label_all=False):
+    """Accuracy (rows: ARI, balanced ARI) against stability and cost, with the fronts among d's pipelines."""
+    fig, axes = plt.subplots(2, 2, figsize=(12, 9.6), sharey="row", sharex="col")
+    for row, (acc, acc_name) in zip(axes, ACC.items()):
+        for ax, (x, better, xlabel) in zip(row, AXES):
+            on_front = pareto(d, acc, x, better)
+            f = d[on_front].sort_values(x)
+            ax.step(f[x], f[acc], where="post" if better else "pre", color=INK_2, lw=1, zorder=1)
+            for on, (_, r) in zip(on_front, d.iterrows()):
+                c = COLOUR[short(r["cluster"])]
+                ax.vlines(r[x], r[acc + "_min"], r[acc + "_max"], color=c, lw=1, alpha=0.5, zorder=2)
+                ax.scatter(r[x], r[acc], s=70 if on else 36, marker=MARKER[short(r["knn"])], zorder=3,
+                           facecolor="none" if r["frozen"] else c, edgecolor=c if r["frozen"] else INK if on else "white",
+                           linewidth=1.2 if on or r["frozen"] else 0.6)
+            # one label per position (pipelines with the same values share it), alternating above and below
+            lab = d if label_all else f
+            for i, ((px, py), names) in enumerate(lab.groupby([x, acc], sort=True)["name"]):
+                ax.annotate("\n".join(names), (px, py), xytext=(7, 8 if i % 2 == 0 else -20), textcoords="offset points",
+                            va="bottom" if i % 2 == 0 else "top", fontsize=8, color=INK)
+            if not better:
+                ax.set_xscale("log")
+                ax.set_xticks([5, 10, 20, 50, 100, 200])
+                ax.xaxis.set_major_formatter(mticker.ScalarFormatter())
+                ax.xaxis.set_minor_formatter(mticker.NullFormatter())
+            ax.grid(color=GRID, lw=0.6)
+            ax.set_axisbelow(True)
+            ax.margins(x=0.12, y=0.12)
+            for sp_ in ("top", "right"):
+                ax.spines[sp_].set_visible(False)
+            ax.set_title(f"{acc_name} vs {'stability' if better else 'cost'}", loc="left", fontsize=11)
+        row[0].set_ylabel(f"{acc_name} against labels →  better")
+    for ax, (_, _, xlabel) in zip(axes[1], AXES):
+        ax.set_xlabel(xlabel)
+    handles = ([plt.Line2D([], [], marker="o", ls="", color=c, label=f"Leiden: {m}") for m, c in COLOUR.items()]
+               + [plt.Line2D([], [], marker=k, ls="", color=INK_2, label=f"kNN: {m}") for m, k in MARKER.items()]
+               + [plt.Line2D([], [], marker="o", ls="", color="white", markeredgecolor=INK, label="on the front (PCA > kNN > Leiden)"),
+                  plt.Line2D([], [], marker="o", ls="", color="white", markeredgecolor=INK_2, markeredgewidth=1.2, label="hollow: same partition at every Leiden seed")])
+    fig.legend(handles=handles, loc="lower center", ncol=4, frameon=False, fontsize=8)
+    fig.tight_layout(rect=(0, 0.06, 1, 1))
+    buf = io.BytesIO()  # figures.py selects the Agg backend, so plt.show() draws nothing
+    fig.savefig(buf, format="png", dpi=150)
+    plt.close(fig)
+    return Image(buf.getvalue())
+
+
+def listing(d):
+    """The members of each front of d, most accurate first."""
+    lines = []
+    for acc, acc_name in ACC.items():
+        for x, better, _ in AXES:
+            f = d[pareto(d, acc, x, better)].sort_values(acc, ascending=False)
+            lines.append(f"- {acc_name} vs {'stability' if better else 'cost (seconds)'}: "
+                         + "; ".join(f"**{r['name']}** ({r[acc]:.3f}, {r[x]:.3g})" for _, r in f.iterrows()))
+    return Markdown("\n".join(lines))
 ```
 
 ```{python}
-Markdown(f"{len(runs)} clusterings from {len(pipes)} pipelines (PCA > kNN > Leiden), {int(pipes['seeds'].max())} Leiden seeds each; "
-         f"PCA and kNN at seed 0. Every Leiden searched the resolution giving {TARGET} clusters "
+Markdown(f"{len(runs)} clusterings from {len(pipes)} pipelines (PCA > kNN > Leiden), {int(pipes['runs'].min())} to {int(pipes['runs'].max())} runs each: "
+         f"{runs['pca_seed'].nunique()} PCA seeds x {runs['knn_seed'].nunique()} kNN seeds x {runs['seed'].nunique()} Leiden seeds, one seed where the module "
+         f"is deterministic (rapids PCA and kNN). Every Leiden searched the resolution giving {TARGET} clusters "
          f"(found: {int(runs['clusters'].min())} to {int(runs['clusters'].max())}).")
 ```
 
-- **Accuracy**: ARI against the celltype.l2 labels, median over seeds (whiskers: the seeds' range).
-- **Stability**: mean ARI between the clusterings of a pipeline's Leiden seeds.
-- **Cost**: wall time of one answer, PCA + kNN + Leiden search, median over seeds (Snakemake's record, cold start included). Jobs ran up to 16 at a time on one node, so times include contention.
+- **ARI**: against the celltype.l2 labels, median over runs (whiskers: the runs' range).
+- **Balanced ARI**: the same with every label weighing the same, whatever its size (Maan et al. 2024; `docs/metrics.md`). Splitting CD14 Mono then costs no more than losing a rare type.
+- **Stability**: mean ARI between a pipeline's runs (PCA, kNN and Leiden seeds all vary).
+- **Cost**: wall time of one answer, PCA + kNN + Leiden search, median over runs (Snakemake's record, cold start included). Jobs ran many at a time on one node, so times include contention.
 
 ```{python}
 fz = pipes[pipes["frozen"]]
 Markdown("" if not len(fz) else
-         f"**{len(fz)} pipelines are drawn hollow and left out of the fronts** ({', '.join(fz['name'])}): all their seeds give the "
+         f"**{len(fz)} pipelines are drawn hollow and left out of the fronts** ({', '.join(fz['name'])}): on a given graph every Leiden seed gives the "
          f"same partition, at a resolution of {fz['resolution'].min():.2g} to {fz['resolution'].max():.2g} where the others need "
          f"{pipes.loc[~pipes['frozen'], 'resolution'].min():.2g} to {pipes.loc[~pipes['frozen'], 'resolution'].max():.2g}. "
-         "The graph is already in about that many pieces, so the search can only return the pieces: a stability of 1 there is not Leiden being stable.")
+         "The graph is already in about that many pieces, so the search can only return the pieces: agreement between Leiden seeds there is not Leiden being stable.")
 ```
 
-brisc's PCA scales every gene to unit variance; scanpy's and rapids' here only centre. Differences between the brisc-PCA pipelines and the rest include that choice, not only the solver.
-
-## Pareto fronts
+The ARIs are low because 30 clusters is the right count but not the right sizes: the labels run from 13,303 cells (CD14 Mono) to 21, while Leiden's 30 clusters are far more even, so the large types are cut into several clusters and the rare ones are not separated. In the most accurate pipeline of the first run (one seed checked), merging clusters that share a majority label gives an ARI of 0.85 with 19 of the 30 types recovered.
 
 ```{python}
-#| label: fronts
-#| fig-width: 12
-#| fig-height: 5.2
-COLOUR = dict(zip(["scanpy", "rapids", "brisc"], OMNICOL))  # by Leiden module
-MARKER = {"scanpy": "o", "rapids": "s", "brisc": "^"}       # by kNN module
+Markdown("Every PCA is centred only (brisc with `scale=False`), so the three differ by solver and precision." if runs["knn_weights"].ne("native").any()
+         else "brisc's PCA scales every gene to unit variance; scanpy's and rapids' here only centre. Differences between the brisc-PCA pipelines and the rest include that choice, not only the solver.")
+```
 
-fig, axes = plt.subplots(1, 2, figsize=(12, 5.2), sharey=True)
-for ax, x, better, col, xlabel in [(axes[0], "stability", True, "front_stability", "stability (ARI between seeds) →  better"),
-                                   (axes[1], "wall_s", False, "front_cost", "better  ←  cost (wall seconds, log)")]:
-    f = pipes[pipes[col]].sort_values(x)
-    ax.step(f[x], f["accuracy"], where="post" if better else "pre", color=INK_2, lw=1, zorder=1)
-    for _, r in pipes.iterrows():
-        on, c = r[col], COLOUR[short(r["cluster"])]
-        ax.vlines(r[x], r["acc_min"], r["acc_max"], color=c, lw=1, alpha=0.5, zorder=2)
-        ax.scatter(r[x], r["accuracy"], s=70 if on else 36, marker=MARKER[short(r["knn"])], zorder=3,
-                   facecolor="none" if r["frozen"] else c, edgecolor=c if r["frozen"] else INK if on else "white",
-                   linewidth=1.2 if on or r["frozen"] else 0.6)
-    # one label per front position (pipelines with the same values share it), alternating above and below
-    for i, ((px, py), names) in enumerate(f.groupby([x, "accuracy"], sort=True)["name"]):
-        ax.annotate("\n".join(names), (px, py), xytext=(7, 8 if i % 2 == 0 else -20), textcoords="offset points",
-                    va="bottom" if i % 2 == 0 else "top", fontsize=8, color=INK)
-    if not better:
-        ax.set_xscale("log")
-        ax.set_xticks([5, 10, 20, 50, 100])
-        ax.xaxis.set_major_formatter(mticker.ScalarFormatter())
-        ax.xaxis.set_minor_formatter(mticker.NullFormatter())
-    ax.set_xlabel(xlabel)
-    ax.grid(color=GRID, lw=0.6)
+## Pareto fronts: every pipeline
+
+```{python}
+#| label: fronts-all
+fronts(pipes)
+```
+
+```{python}
+listing(pipes)
+```
+
+## Pareto fronts: one tool end to end
+
+The three pipelines that stay within one tool (PCA, kNN and Leiden all scanpy, all rapids-singlecell or all brisc), each on the graph that tool builds by default (scanpy and rapids: UMAP weights; brisc: its own SNN graph), with the fronts among those three only.
+
+```{python}
+#| label: fronts-pure
+fronts(pipes[pipes["pure"]], label_all=True)
+```
+
+```{python}
+listing(pipes[pipes["pure"]])
+```
+
+## UMAP or SNN edge weights
+
+```{python}
+#| label: weights
+# the same pipeline (PCA, kNN module, Leiden) on the same neighbours, weighted two ways
+w = pipes[pipes["weights"].isin(["umap", "snn"])].pivot_table(index=["pca", "knn", "cluster"], columns="weights",
+                                                               values=["ari", "bari", "stability", "wall_s"])
+paired = len(w) and {"umap", "snn"} <= set(w.columns.get_level_values(1))
+if paired:
+    w = w.dropna()
+    fig, axes = plt.subplots(1, 3, figsize=(12, 4.4))
+    for ax, (col, title) in zip(axes, [("ari", "ARI"), ("bari", "balanced ARI"), ("stability", "stability")]):
+        lo, hi = w[col].to_numpy().min(), w[col].to_numpy().max()
+        pad = (hi - lo) * 0.06
+        ax.plot([lo - pad, hi + pad], [lo - pad, hi + pad], color=INK_2, lw=0.8, zorder=1)
+        for (p, k, c), r in w[col].iterrows():
+            ax.scatter(r["umap"], r["snn"], s=42, marker=MARKER[short(k)], color=COLOUR[short(c)], edgecolor="white", linewidth=0.6, zorder=3)
+        ax.set_xlabel(f"{title}, UMAP weights")
+        ax.set_ylabel(f"{title}, SNN weights")
+        ax.set_title(f"{title}: above the line, SNN is better", loc="left", fontsize=10)
+        ax.set_aspect("equal")
+        ax.grid(color=GRID, lw=0.6)
+        ax.set_axisbelow(True)
+        for sp_ in ("top", "right"):
+            ax.spines[sp_].set_visible(False)
+    handles = ([plt.Line2D([], [], marker="o", ls="", color=c, label=f"Leiden: {m}") for m, c in COLOUR.items()]
+               + [plt.Line2D([], [], marker=k, ls="", color=INK_2, label=f"kNN: {m}") for m, k in MARKER.items()])
+    fig.legend(handles=handles, loc="lower center", ncol=6, frameon=False, fontsize=8)
+    fig.tight_layout(rect=(0, 0.07, 1, 1))
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=150)
+    plt.close(fig)
+out = Image(buf.getvalue()) if paired else Markdown("This run has one edge weighting per kNN module, so there is nothing to pair.")
+out
+```
+
+```{python}
+if paired:
+    d = pd.DataFrame({"kNN": [short(k) for _, k, _ in w.index], "Leiden": [short(c) for *_, c in w.index]})
+    for col, title in [("ari", "ARI"), ("bari", "balanced ARI"), ("stability", "stability")]:
+        d[title] = (w[col]["snn"] - w[col]["umap"]).to_numpy()
+    t = d.groupby(["kNN", "Leiden"]).agg(["median", "min", "max"])
+    t = pd.DataFrame({c: [f"{m:+.3f} ({a:+.3f} to {b:+.3f})" for m, a, b in t[c].to_numpy()] for c in ["ARI", "balanced ARI", "stability"]}, index=t.index).reset_index()
+out = Markdown("SNN minus UMAP on the same neighbours, median over the PCA modules (range):\n\n" + t.to_markdown(index=False)) if paired else Markdown("")
+out
+```
+
+Each point is one pipeline run with both weightings: the kNN module finds the neighbours once per seed and writes them with UMAP's fuzzy weights or with the SNN Jaccard index (pruned at 1/15), so the two differ only in the edge weights. brisc's own SNN graph is a third weighting, not in this comparison.
+
+## Resolution the search settles on
+
+The resolution (γ) at which each Leiden gives the target number of clusters, one point per run. One panel per kNN module and edge weighting: γ depends on the graph's edge weights, so it is comparable within a panel, not across them (each panel has its own scale).
+
+```{python}
+#| label: resolution
+PCA_MARKER = {"scanpy": "o", "rapids": "s", "brisc": "^"}
+tools = list(COLOUR)
+graphs = [(k, w) for k in tools for w in ("native", "umap", "snn") if ((runs["knn"].map(short) == k) & (runs["knn_weights"] == w)).any()]
+ncol = min(4, len(graphs))
+nrow = -(-len(graphs) // ncol)
+fig, axes = plt.subplots(nrow, ncol, figsize=(4 * ncol, 4.2 * nrow), squeeze=False)  # own y range per panel: the graphs differ by orders of magnitude
+rng = np.random.default_rng(0)
+for ax in axes.ravel()[len(graphs):]:
+    ax.set_visible(False)
+for ax, (knn, w) in zip(axes.ravel(), graphs):
+    for i, tool in enumerate(tools):
+        d = runs[(runs["knn"].map(short) == knn) & (runs["knn_weights"] == w) & (runs["cluster"].map(short) == tool)]
+        for j, (pca, mk) in enumerate(PCA_MARKER.items()):
+            e = d[d["pca"].map(short) == pca]
+            ax.scatter(i + (j - 1) * 0.22 + rng.uniform(-0.07, 0.07, len(e)), e["resolution"], s=14, marker=mk,
+                       color=COLOUR[tool], alpha=0.6, linewidth=0)
+    ax.set_yscale("log")
+    ax.yaxis.set_major_formatter(mticker.FormatStrFormatter("%g"))
+    lo, hi = ax.get_ylim()  # minor tick labels only where the panel spans under a decade
+    ax.yaxis.set_minor_formatter(mticker.FormatStrFormatter("%g") if hi / lo < 10 else mticker.NullFormatter())
+    ax.tick_params(axis="y", which="minor", labelsize=7)
+    ax.set_xticks(range(len(tools)), [f"Leiden:\n{t}" for t in tools])
+    ax.set_title(f"kNN: {knn}, weights: {w}", loc="left", fontsize=11)
+    ax.grid(color=GRID, lw=0.6, axis="y")
     ax.set_axisbelow(True)
-    for s in ("top", "right"):
-        ax.spines[s].set_visible(False)
-axes[0].set_ylabel("accuracy (ARI against labels) →  better")
-axes[0].set_title("accuracy vs stability", loc="left", fontsize=11)
-axes[1].set_title("accuracy vs cost", loc="left", fontsize=11)
-handles = ([plt.Line2D([], [], marker="o", ls="", color=c, label=f"Leiden: {m}") for m, c in COLOUR.items()]
-           + [plt.Line2D([], [], marker=k, ls="", color=INK_2, label=f"kNN: {m}") for m, k in MARKER.items()]
-           + [plt.Line2D([], [], marker="o", ls="", color="white", markeredgecolor=INK, label="on the front (labelled PCA > kNN > Leiden)"),
-              plt.Line2D([], [], marker="o", ls="", color="white", markeredgecolor=INK_2, markeredgewidth=1.2, label="hollow: same partition at every seed")])
-fig.legend(handles=handles, loc="lower center", ncol=4, frameon=False, fontsize=8)
-fig.tight_layout(rect=(0, 0.09, 1, 1))
-buf = io.BytesIO()  # figures.py selects the Agg backend, so plt.show() draws nothing
+    for sp_ in ("top", "right"):
+        ax.spines[sp_].set_visible(False)
+for row in axes:
+    row[0].set_ylabel(f"resolution γ giving {TARGET} clusters (log)")
+fig.legend(handles=[plt.Line2D([], [], marker=m, ls="", color=INK_2, label=f"PCA: {p}") for p, m in PCA_MARKER.items()],
+           loc="lower center", ncol=3, frameon=False, fontsize=8)
+fig.tight_layout(rect=(0, 0.07 / nrow, 1, 1))
+buf = io.BytesIO()
 fig.savefig(buf, format="png", dpi=150)
 plt.close(fig)
 Image(buf.getvalue())
 ```
 
 ```{python}
-def listing(col, x, asc):
-    f = pipes[pipes[col]].sort_values("accuracy", ascending=False)
-    return "; ".join(f"**{r['name']}** ({r['accuracy']:.3f}, {r[x]:.3g})" for _, r in f.iterrows())
-
-
-Markdown(f"- Accuracy vs stability front (accuracy, stability): {listing('front_stability', 'stability', False)}\n"
-         f"- Accuracy vs cost front (accuracy, seconds): {listing('front_cost', 'wall_s', True)}")
+r = runs.assign(knn=runs["knn"].map(short) + " / " + runs["knn_weights"], Leiden=runs["cluster"].map(short))
+r = r.groupby(["knn", "Leiden"])["resolution"].agg(["median", "min", "max"]).map("{:.3g}".format).reset_index()
+Markdown(r.rename(columns={"knn": "kNN / weights", "median": "γ median"}).to_markdown(index=False))
 ```
 
 ## Every pipeline
 
 ```{python}
-t = pipes.sort_values("accuracy", ascending=False)
+flags = {(acc, x): pareto(pipes, acc, x, better) for acc in ACC for x, better, _ in AXES}
+on = [", ".join(f"{ACC[acc]} vs {'stability' if x == 'stability' else 'cost'}" for (acc, x), m in flags.items() if m[i]) for i in range(len(pipes))]
+t = pipes.assign(fronts=np.where(pipes["frozen"], "frozen", on)).sort_values("ari", ascending=False)
 t = pd.DataFrame({
-    "PCA > kNN > Leiden": t["name"], "accuracy": t["accuracy"].map("{:.3f}".format),
-    "seed range": [f"{a:.3f} to {b:.3f}" for a, b in zip(t["acc_min"], t["acc_max"])],
-    "stability": t["stability"].map("{:.3f}".format), "wall s": t["wall_s"].map("{:.0f}".format),
-    "of which Leiden s": t["cluster_s"].map("{:.0f}".format), "peak RSS MB": t["peak_rss_mb"].map("{:.0f}".format),
+    "PCA > kNN > Leiden": t["name"], "runs": t["runs"], "ARI": t["ari"].map("{:.3f}".format),
+    "ARI range": [f"{a:.3f} to {b:.3f}" for a, b in zip(t["ari_min"], t["ari_max"])],
+    "balanced ARI": t["bari"].map("{:.3f}".format),
+    "stability": t["stability"].map("{:.3f}".format), "Leiden seeds only": t["stability_leiden"].map("{:.3f}".format),
+    "wall s": t["wall_s"].map("{:.0f}".format), "of which Leiden s": t["cluster_s"].map("{:.0f}".format),
+    "peak RSS MB": t["peak_rss_mb"].map("{:.0f}".format),
+    "peak GPU MB": t["peak_gpu_mb"].map(lambda v: "" if pd.isna(v) else f"{v:.0f}"),
     "clusters": [f"{a}" if a == b else f"{a} to {b}" for a, b in zip(t["k_min"], t["k_max"])],
-    "resolution": t["resolution"].map("{:.2g}".format),
-    "front: stability": np.where(t["frozen"], "frozen", t["front_stability"].map({True: "yes", False: ""})),
-    "front: cost": t["front_cost"].map({True: "yes", False: ""}),
+    "resolution": t["resolution"].map("{:.2g}".format), "on the fronts": t["fronts"],
 })
 Markdown(t.to_markdown(index=False))
 ```
 
-Peak memory is a lower bound for long jobs (Snakemake samples sparsely) and counts host memory only, so it is listed but not used as the cost.
+```{python}
+src_ = runs["cost_source"].str.split("/", expand=True).set_axis(["PCA", "kNN", "Leiden"], axis=1)
+Markdown("Time and peak memory per job come from its denet trace where it has one (sampled throughout, GPU memory included), else from Snakemake's record "
+         "(sparse samples: a lower bound, and empty for jobs of a few seconds). In this run: "
+         + "; ".join(f"{st} {', '.join(f'{k} {v}' for k, v in src_[st].value_counts().items())}" for st in src_)
+         + ". Peak memory is the largest of a pipeline's three jobs, over its runs; it is listed, not used as the cost.")
+```

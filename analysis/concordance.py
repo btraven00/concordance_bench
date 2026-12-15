@@ -194,6 +194,27 @@ def ari(a, b):
     return float((sum_ij - expected) / (top - expected))
 
 
+def bari(truth, clusters):
+    """Balanced ARI of Maan et al. 2024, written from the balanced-clustering package's
+    balanced_adjusted_rand_index, step for step: the ARI on a contingency table whose rows, the
+    true labels, are each rescaled to the mean label size and truncated to whole cells. Every
+    label then weighs the same, however many cells it has, so splitting a large type costs no
+    more than splitting a rare one. Not symmetric: the labels come first. Integer codes."""
+    a, b = np.asarray(truth, dtype=np.int64), np.asarray(clusters, dtype=np.int64)
+    nb = int(b.max()) + 1
+    table = np.bincount(a * nb + b, minlength=(int(a.max()) + 1) * nb).reshape(-1, nb).astype(np.float64)
+    sizes = table.sum(axis=1)
+    table = (table * (1 / (sizes / round(sizes.mean())))[:, None]).astype(np.int64)
+    n, ss = len(a), int((table ** 2).sum())  # n stays the real cell count, as in the package
+    tp = ss - n
+    fp = int((table @ table.sum(axis=0)).sum()) - ss
+    fn = int((table.T @ table.sum(axis=1)).sum()) - ss
+    tn = n * n - fp - fn - ss
+    if fn == 0 and fp == 0:
+        return 1.0
+    return 2.0 * (tp * tn - fn * fp) / ((tp + fn) * (fn + tn) + (tp + fp) * (fp + tn))
+
+
 def _contingency(a, b):
     """Sparse contingency table of two integer-coded partitions, and their cluster sizes."""
     a, b = np.asarray(a, dtype=np.int64), np.asarray(b, dtype=np.int64)

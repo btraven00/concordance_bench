@@ -5,20 +5,29 @@ The `results` gather stage (benchmark-oracle.yaml): ob 0.8 passes --from-files, 
 lineage.json, whose members list every clusters_tsv (older runtimes: --clusters_tsv paths).
 Each clustering's truth file is the input node's, up its own path. One row per clustering, written to results.tsv:
 
-  dataset, pca, knn, cluster, pipeline, seed   the lineage (analysis/load.py)
+  dataset, pca, knn, cluster, pipeline         the lineage (analysis/load.py)
+  knn_weights                                  the kNN module's --connectivities (native when not set);
+                                               part of the pipeline's name when set: nn_x:snn
+  pca_seed, knn_seed, seed                     random_seed of the three jobs (seed: the clustering's)
   clusters                                     clusters found
   resolution, probes                           what the oracle search settled on and how many Leiden
                                                runs it took (from the job's log; empty without one)
   ari_truth, nvi_truth                         against the labels (`truths`); nvi_truth = 1 - NVI
+  bari_truth                                   balanced ARI: every label weighs the same (docs/metrics.md)
   homogeneity, completeness
-  stability                                    mean ARI with the pipeline's other cluster seeds
+  stability                                    mean ARI with the pipeline's other runs (any seed differing)
+  stability_leiden                             mean ARI with the other Leiden seeds on the same graph
   pca_s, knn_s, cluster_s, wall_s              wall time of the three jobs and their sum
-  peak_rss_mb                                  largest of the three jobs' peak memory
+  pca_rss_mb, knn_rss_mb, cluster_rss_mb       peak host memory of each job
+  peak_rss_mb                                  the largest of the three
+  peak_gpu_mb                                  largest peak GPU memory among the jobs with a denet trace
+  cost_source                                  where each job's time and memory come from, pca/knn/cluster
   cost_gb_s                                    peak GB x wall_s (one answer of the pipeline)
 
-Metrics are analysis/concordance.py's. Cost is Snakemake's performance.txt for all three jobs
-(the cluster-with-oracle entrypoints have no denet trace, and one source keeps the stages
-comparable): wall time is exact, peak memory a lower bound on long jobs (sparse sampling).
+Metrics are analysis/concordance.py's. Time and memory are analysis/resources.py's: the job's
+denet trace (the -prof entrypoints: sampled throughout, GPU memory included) when it has one,
+else Snakemake's performance.txt (wall time exact, peak memory a lower bound on long jobs: it
+samples sparsely). cost_source says which, e.g. denet/denet/snakemake.
 """
 
 import argparse
@@ -34,13 +43,15 @@ from sklearn.metrics import homogeneity_completeness_v_measure
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "analysis"))
 import concordance as cc  # noqa: E402
 import load  # noqa: E402
+import resources  # noqa: E402
 
 
 def job_cost(node_dir, cache={}):
-    """(wall seconds, peak RSS in MB) of the job that wrote node_dir."""
+    """(wall seconds, peak RSS in MB, peak GPU MB or nan, source) of the job that wrote node_dir."""
     if node_dir not in cache:
-        r = pd.read_csv(node_dir / "performance.txt", sep="\t").iloc[-1]
-        cache[node_dir] = (float(r["s"]), float(pd.to_numeric(r["max_rss"], errors="coerce")))
+        rec = resources.read_denet(resources.trace_path(node_dir))[1] or resources.read_performance(node_dir / "performance.txt")
+        gpu = rec.get("gpu_mem_peak_mb")
+        cache[node_dir] = (float(rec["s"]), float(rec["max_rss"]), np.nan if gpu is None else float(gpu), rec["source"])
     return cache[node_dir]
 
 
@@ -75,25 +86,34 @@ def gather(cluster_paths):
         tc, c = cc.codes(truth), cc.codes(lab)
         h, comp, _ = homogeneity_completeness_v_measure(tc, c)
         cost = [job_cost(d) for d in (p.parents[2], p.parents[1], p.parents[0])]  # pca, knn, cluster
-        wall, rss = sum(s for s, _ in cost), np.nanmax([m for _, m in cost])
+        wall, rss = sum(c[0] for c in cost), np.nanmax([c[1] for c in cost])
+        gpu = [c[2] for c in cost if np.isfinite(c[2])]
         resolution, probes = search_of(p.parent)
+        weights = dict(knn.settings).get("connectivities")
         rows.append({
             "dataset": data.module, "pca": pca.module, "knn": knn.module, "cluster": clu.module,
-            "pipeline": " > ".join((pca.module, knn.module, clu.module)),
+            "knn_weights": weights or "native",
+            "pipeline": " > ".join((pca.module, knn.module + (f":{weights}" if weights else ""), clu.module)),
+            "pca_seed": dict(pca.seeds).get("random_seed"), "knn_seed": dict(knn.seeds).get("random_seed"),
             "seed": dict(clu.seeds).get("random_seed"), "clusters": int(c.max()) + 1,
             "resolution": resolution, "probes": probes,
-            "ari_truth": cc.ari(tc, c), "nvi_truth": cc.nvi(tc, c), "homogeneity": h, "completeness": comp,
-            "stability": np.nan,
+            "ari_truth": cc.ari(tc, c), "bari_truth": cc.bari(tc, c), "nvi_truth": cc.nvi(tc, c), "homogeneity": h, "completeness": comp,
+            "stability": np.nan, "stability_leiden": np.nan,
             "pca_s": cost[0][0], "knn_s": cost[1][0], "cluster_s": cost[2][0], "wall_s": wall,
-            "peak_rss_mb": rss, "cost_gb_s": rss / 1024 * wall,
+            "pca_rss_mb": cost[0][1], "knn_rss_mb": cost[1][1], "cluster_rss_mb": cost[2][1], "peak_rss_mb": rss,
+            "peak_gpu_mb": max(gpu) if gpu else np.nan, "cost_source": "/".join(c[3] for c in cost),
+            "cost_gb_s": rss / 1024 * wall,
         })
         codes.append(c)
     df = pd.DataFrame(rows)
     for _, idx in df.groupby(["dataset", "pipeline"]).groups.items():
+        same_graph = df.loc[idx, ["pca_seed", "knn_seed"]].astype(str).agg(" ".join, axis=1)
         for i in idx:
-            others = [cc.ari(codes[i], codes[j]) for j in idx if j != i]
-            df.loc[i, "stability"] = np.mean(others) if others else np.nan
-    return df.sort_values(["dataset", "pipeline", "seed"]).reset_index(drop=True)
+            others = {j: cc.ari(codes[i], codes[j]) for j in idx if j != i}
+            leiden = [a for j, a in others.items() if same_graph[j] == same_graph[i]]
+            df.loc[i, "stability"] = np.mean(list(others.values())) if others else np.nan
+            df.loc[i, "stability_leiden"] = np.mean(leiden) if leiden else np.nan
+    return df.sort_values(["dataset", "pipeline", "pca_seed", "knn_seed", "seed"]).reset_index(drop=True)
 
 
 def main():
