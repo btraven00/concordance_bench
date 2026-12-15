@@ -32,7 +32,12 @@ def test_gather(tmp_path):
         paths.append(d / "cl_x_clusters.tsv")
         pd.DataFrame({"cell_id": cells[::-1], "cluster": labels[::-1]}).to_csv(paths[-1], sep="\t", index=False)
 
+    (tmp_path / ".logs").mkdir()
+    (tmp_path / ".logs" / "data_d_00000000_input_hao_input_00000000_pca_pc_x_00000000_knn_nn_x_00000000_cluster_cl_x_00000000.log").write_text(
+        "  resolution 1 -> 3 clusters\n  resolution 0.25 gives 2 clusters (target 2), 4 Leiden runs\n")
+
     df = gather_results.gather(paths)
+    assert df.loc[0, "resolution"] == 0.25 and df.loc[0, "probes"] == 4 and pd.isna(df.loc[1, "resolution"])  # seed 1: no log
     assert list(df["seed"]) == [0, 1] and set(df["pipeline"]) == {"pc_x > nn_x > cl_x"}
     assert df.loc[0, "ari_truth"] == 1.0 and 0 < df.loc[1, "ari_truth"] < 1
     assert df.loc[0, "stability"] == df.loc[1, "stability"] == df.loc[1, "ari_truth"]  # 2 seeds: their one pair

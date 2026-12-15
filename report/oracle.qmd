@@ -24,14 +24,16 @@ jupyter: python3
 #| label: setup
 # Reads the results stage's dataframe (modules/gather_results.py): $ORACLE_RESULTS, default the
 # one results.tsv under ../out-oracle. Render: `pixi run report-oracle`.
+import io
 import os
 import sys
 from pathlib import Path
 
 import matplotlib.pyplot as plt
+import matplotlib.ticker as mticker
 import numpy as np
 import pandas as pd
-from IPython.display import Markdown
+from IPython.display import Image, Markdown
 
 sys.path.insert(0, str(Path.cwd().parent / "analysis"))
 from figures import GRID, INK, INK_2, OMNICOL  # noqa: E402
@@ -46,13 +48,17 @@ g = runs.groupby("pipeline", sort=False)
 pipes = g.agg(pca=("pca", "first"), knn=("knn", "first"), cluster=("cluster", "first"), seeds=("seed", "nunique"),
               accuracy=("ari_truth", "median"), acc_min=("ari_truth", "min"), acc_max=("ari_truth", "max"),
               stability=("stability", "mean"), wall_s=("wall_s", "median"), cluster_s=("cluster_s", "median"),
-              peak_rss_mb=("peak_rss_mb", "max"), k_min=("clusters", "min"), k_max=("clusters", "max")).reset_index()
+              peak_rss_mb=("peak_rss_mb", "max"), k_min=("clusters", "min"), k_max=("clusters", "max"),
+              resolution=("resolution", "median")).reset_index()
+# every seed gave the same partition: Leiden is not choosing anything (see the text below)
+pipes["frozen"] = pipes["stability"] > 1 - 1e-9
 
 
 def pareto(d, x, x_higher_is_better):
     """Pipelines no other pipeline beats on both accuracy and x (at least as good on both, better on one)."""
     a, v = d["accuracy"].to_numpy(), d[x].to_numpy() * (1 if x_higher_is_better else -1)
-    return np.array([not np.any((a >= a[i]) & (v >= v[i]) & ((a > a[i]) | (v > v[i]))) for i in range(len(d))])
+    ok = ~d["frozen"].to_numpy()  # frozen pipelines neither sit on a front nor push others off it
+    return np.array([ok[i] and not np.any(ok & (a >= a[i]) & (v >= v[i]) & ((a > a[i]) | (v > v[i]))) for i in range(len(d))])
 
 
 pipes["front_stability"] = pareto(pipes, "stability", True)
@@ -69,7 +75,18 @@ Markdown(f"{len(runs)} clusterings from {len(pipes)} pipelines (PCA > kNN > Leid
 
 - **Accuracy**: ARI against the celltype.l2 labels, median over seeds (whiskers: the seeds' range).
 - **Stability**: mean ARI between the clusterings of a pipeline's Leiden seeds.
-- **Cost**: wall time of one answer, PCA + kNN + Leiden search, median over seeds (Snakemake's record, cold start included).
+- **Cost**: wall time of one answer, PCA + kNN + Leiden search, median over seeds (Snakemake's record, cold start included). Jobs ran up to 16 at a time on one node, so times include contention.
+
+```{python}
+fz = pipes[pipes["frozen"]]
+Markdown("" if not len(fz) else
+         f"**{len(fz)} pipelines are drawn hollow and left out of the fronts** ({', '.join(fz['name'])}): all their seeds give the "
+         f"same partition, at a resolution of {fz['resolution'].min():.2g} to {fz['resolution'].max():.2g} where the others need "
+         f"{pipes.loc[~pipes['frozen'], 'resolution'].min():.2g} to {pipes.loc[~pipes['frozen'], 'resolution'].max():.2g}. "
+         "The graph is already in about that many pieces, so the search can only return the pieces: a stability of 1 there is not Leiden being stable.")
+```
+
+brisc's PCA scales every gene to unit variance; scanpy's and rapids' here only centre. Differences between the brisc-PCA pipelines and the rest include that choice, not only the solver.
 
 ## Pareto fronts
 
@@ -86,14 +103,20 @@ for ax, x, better, col, xlabel in [(axes[0], "stability", True, "front_stability
     f = pipes[pipes[col]].sort_values(x)
     ax.step(f[x], f["accuracy"], where="post" if better else "pre", color=INK_2, lw=1, zorder=1)
     for _, r in pipes.iterrows():
-        on = r[col]
-        ax.vlines(r[x], r["acc_min"], r["acc_max"], color=COLOUR[short(r["cluster"])], lw=1, alpha=0.5, zorder=2)
+        on, c = r[col], COLOUR[short(r["cluster"])]
+        ax.vlines(r[x], r["acc_min"], r["acc_max"], color=c, lw=1, alpha=0.5, zorder=2)
         ax.scatter(r[x], r["accuracy"], s=70 if on else 36, marker=MARKER[short(r["knn"])], zorder=3,
-                   color=COLOUR[short(r["cluster"])], edgecolor=INK if on else "white", linewidth=1.2 if on else 0.6)
-        if on:
-            ax.annotate(r["name"], (r[x], r["accuracy"]), xytext=(6, 6), textcoords="offset points", fontsize=8, color=INK)
+                   facecolor="none" if r["frozen"] else c, edgecolor=c if r["frozen"] else INK if on else "white",
+                   linewidth=1.2 if on or r["frozen"] else 0.6)
+    # one label per front position (pipelines with the same values share it), alternating above and below
+    for i, ((px, py), names) in enumerate(f.groupby([x, "accuracy"], sort=True)["name"]):
+        ax.annotate("\n".join(names), (px, py), xytext=(7, 8 if i % 2 == 0 else -20), textcoords="offset points",
+                    va="bottom" if i % 2 == 0 else "top", fontsize=8, color=INK)
     if not better:
         ax.set_xscale("log")
+        ax.set_xticks([5, 10, 20, 50, 100])
+        ax.xaxis.set_major_formatter(mticker.ScalarFormatter())
+        ax.xaxis.set_minor_formatter(mticker.NullFormatter())
     ax.set_xlabel(xlabel)
     ax.grid(color=GRID, lw=0.6)
     ax.set_axisbelow(True)
@@ -104,10 +127,14 @@ axes[0].set_title("accuracy vs stability", loc="left", fontsize=11)
 axes[1].set_title("accuracy vs cost", loc="left", fontsize=11)
 handles = ([plt.Line2D([], [], marker="o", ls="", color=c, label=f"Leiden: {m}") for m, c in COLOUR.items()]
            + [plt.Line2D([], [], marker=k, ls="", color=INK_2, label=f"kNN: {m}") for m, k in MARKER.items()]
-           + [plt.Line2D([], [], marker="o", ls="", color="white", markeredgecolor=INK, label="on the front (labelled PCA > kNN > Leiden)")])
-fig.legend(handles=handles, loc="lower center", ncol=7, frameon=False, fontsize=8)
-fig.tight_layout(rect=(0, 0.05, 1, 1))
-plt.show()
+           + [plt.Line2D([], [], marker="o", ls="", color="white", markeredgecolor=INK, label="on the front (labelled PCA > kNN > Leiden)"),
+              plt.Line2D([], [], marker="o", ls="", color="white", markeredgecolor=INK_2, markeredgewidth=1.2, label="hollow: same partition at every seed")])
+fig.legend(handles=handles, loc="lower center", ncol=4, frameon=False, fontsize=8)
+fig.tight_layout(rect=(0, 0.09, 1, 1))
+buf = io.BytesIO()  # figures.py selects the Agg backend, so plt.show() draws nothing
+fig.savefig(buf, format="png", dpi=150)
+plt.close(fig)
+Image(buf.getvalue())
 ```
 
 ```{python}
@@ -130,7 +157,8 @@ t = pd.DataFrame({
     "stability": t["stability"].map("{:.3f}".format), "wall s": t["wall_s"].map("{:.0f}".format),
     "of which Leiden s": t["cluster_s"].map("{:.0f}".format), "peak RSS MB": t["peak_rss_mb"].map("{:.0f}".format),
     "clusters": [f"{a}" if a == b else f"{a} to {b}" for a, b in zip(t["k_min"], t["k_max"])],
-    "front: stability": t["front_stability"].map({True: "yes", False: ""}),
+    "resolution": t["resolution"].map("{:.2g}".format),
+    "front: stability": np.where(t["frozen"], "frozen", t["front_stability"].map({True: "yes", False: ""})),
     "front: cost": t["front_cost"].map({True: "yes", False: ""}),
 })
 Markdown(t.to_markdown(index=False))
