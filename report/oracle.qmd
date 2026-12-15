@@ -57,8 +57,8 @@ pipes = g.agg(pca=("pca", "first"), knn=("knn", "first"), weights=("knn_weights"
               stability=("stability", "mean"), wall_s=("wall_s", "median"), cluster_s=("cluster_s", "median"),
               peak_rss_mb=("peak_rss_mb", "max"), peak_gpu_mb=("peak_gpu_mb", "max"), k_min=("clusters", "min"), k_max=("clusters", "max"),
               resolution=("resolution", "median"), stability_leiden=("stability_leiden", "mean")).reset_index()
-# on every graph, every Leiden seed gave the same partition: Leiden is not choosing anything (see the text below)
-pipes["frozen"] = pipes["stability_leiden"] > 1 - 1e-9
+# on every graph, every Leiden seed gave the same partition to within 0.001 ARI: Leiden is not choosing anything (see the text below)
+pipes["frozen"] = pipes["stability_leiden"] > 0.999
 short = lambda m: m.split("_")[1]  # pc_scanpy -> scanpy  # noqa: E731
 # kNN weights in the name unless they are the module's own (native): scanpy > rapids·snn > brisc
 pipes["name"] = [f"{short(p)} > {short(k)}{'' if w == 'native' else '·' + w} > {short(c)}"
@@ -96,9 +96,10 @@ def fronts(d, label_all=False):
                            facecolor="none" if r["frozen"] else c, edgecolor=c if r["frozen"] else INK if on else "white",
                            linewidth=1.2 if on or r["frozen"] else 0.6)
             # one label per position (pipelines with the same values share it), alternating above and below
-            lab = d if label_all else f
+            # with every pipeline drawn, names collide: number the front (1 = most accurate) as the list below does
+            lab = d if label_all else f.assign(name=f[acc].rank(ascending=False, method="first").astype(int).astype(str))
             for i, ((px, py), names) in enumerate(lab.groupby([x, acc], sort=True)["name"]):
-                ax.annotate("\n".join(names), (px, py), xytext=(7, 8 if i % 2 == 0 else -20), textcoords="offset points",
+                ax.annotate(("\n" if label_all else ", ").join(names), (px, py), xytext=(7, 8 if i % 2 == 0 else -20), textcoords="offset points",
                             va="bottom" if i % 2 == 0 else "top", fontsize=8, color=INK)
             if not better:
                 ax.set_xscale("log")
@@ -116,7 +117,7 @@ def fronts(d, label_all=False):
         ax.set_xlabel(xlabel)
     handles = ([plt.Line2D([], [], marker="o", ls="", color=c, label=f"Leiden: {m}") for m, c in COLOUR.items()]
                + [plt.Line2D([], [], marker=k, ls="", color=INK_2, label=f"kNN: {m}") for m, k in MARKER.items()]
-               + [plt.Line2D([], [], marker="o", ls="", color="white", markeredgecolor=INK, label="on the front (PCA > kNN > Leiden)"),
+               + [plt.Line2D([], [], marker="o", ls="", color="white", markeredgecolor=INK, label="on the front (numbered or named as listed below)"),
                   plt.Line2D([], [], marker="o", ls="", color="white", markeredgecolor=INK_2, markeredgewidth=1.2, label="hollow: same partition at every Leiden seed")])
     fig.legend(handles=handles, loc="lower center", ncol=4, frameon=False, fontsize=8)
     fig.tight_layout(rect=(0, 0.06, 1, 1))
@@ -133,15 +134,24 @@ def listing(d):
         for x, better, _ in AXES:
             f = d[pareto(d, acc, x, better)].sort_values(acc, ascending=False)
             lines.append(f"- {acc_name} vs {'stability' if better else 'cost (seconds)'}: "
-                         + "; ".join(f"**{r['name']}** ({r[acc]:.3f}, {r[x]:.3g})" for _, r in f.iterrows()))
+                         + "; ".join(f"{i}. **{r['name']}** ({r[acc]:.3f}, {r[x]:.3g})" for i, (_, r) in enumerate(f.iterrows(), 1)))
     return Markdown("\n".join(lines))
 ```
 
 ```{python}
 Markdown(f"{len(runs)} clusterings from {len(pipes)} pipelines (PCA > kNN > Leiden), {int(pipes['runs'].min())} to {int(pipes['runs'].max())} runs each: "
          f"{runs['pca_seed'].nunique()} PCA seeds x {runs['knn_seed'].nunique()} kNN seeds x {runs['seed'].nunique()} Leiden seeds, one seed where the module "
-         f"is deterministic (rapids PCA and kNN). Every Leiden searched the resolution giving {TARGET} clusters "
+         f"takes none (rapids PCA and kNN). Every Leiden searched the resolution giving {TARGET} clusters "
          f"(found: {int(runs['clusters'].min())} to {int(runs['clusters'].max())}).")
+```
+
+```{python}
+import itertools
+have = set(zip(pipes["pca"], pipes["knn"], pipes["weights"], pipes["cluster"]))
+graphs_ = sorted(set(zip(pipes["knn"], pipes["weights"])))
+gone = [f"{short(p)} > {short(k)}{'' if w == 'native' else '·' + w} > {short(c)}"
+        for p, (k, w), c in itertools.product(sorted(pipes["pca"].unique()), graphs_, sorted(pipes["cluster"].unique())) if (p, k, w, c) not in have]
+Markdown("" if not gone else f"**{len(gone)} pipelines of the plan have no result and are missing below:** {', '.join(gone)}.")
 ```
 
 - **ARI**: against the celltype.l2 labels, median over runs (whiskers: the runs' range).
@@ -153,7 +163,7 @@ Markdown(f"{len(runs)} clusterings from {len(pipes)} pipelines (PCA > kNN > Leid
 fz = pipes[pipes["frozen"]]
 Markdown("" if not len(fz) else
          f"**{len(fz)} pipelines are drawn hollow and left out of the fronts** ({', '.join(fz['name'])}): on a given graph every Leiden seed gives the "
-         f"same partition, at a resolution of {fz['resolution'].min():.2g} to {fz['resolution'].max():.2g} where the others need "
+         f"same partition (ARI between them above 0.999), at a resolution of {fz['resolution'].min():.2g} to {fz['resolution'].max():.2g} where the others need "
          f"{pipes.loc[~pipes['frozen'], 'resolution'].min():.2g} to {pipes.loc[~pipes['frozen'], 'resolution'].max():.2g}. "
          "The graph is already in about that many pieces, so the search can only return the pieces: agreement between Leiden seeds there is not Leiden being stable.")
 ```
