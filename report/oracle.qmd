@@ -1,0 +1,139 @@
+---
+title: "concordance-bench · oracle slice"
+subtitle: "scanpy, rapids-singlecell and brisc on Hao 50k, Leiden at the true number of clusters"
+format:
+  html:
+    embed-resources: true
+    page-layout: full
+    theme: default
+    include-in-header:
+      text: |
+        <style>
+        table { font-size: 0.8rem; border-collapse: collapse; }
+        td, th { padding: 2px 8px; white-space: nowrap; text-align: left; }
+        th { border-bottom: 1px solid #999; }
+        tr:nth-child(even) td { background: #f6f6f4; }
+        </style>
+execute:
+  echo: false
+  warning: false
+jupyter: python3
+---
+
+```{python}
+#| label: setup
+# Reads the results stage's dataframe (modules/gather_results.py): $ORACLE_RESULTS, default the
+# one results.tsv under ../out-oracle. Render: `pixi run report-oracle`.
+import os
+import sys
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+from IPython.display import Markdown
+
+sys.path.insert(0, str(Path.cwd().parent / "analysis"))
+from figures import GRID, INK, INK_2, OMNICOL  # noqa: E402
+
+src = os.environ.get("ORACLE_RESULTS") or str(next(Path("../out-oracle").glob("results.*/results.tsv")))
+runs = pd.read_csv(src, sep="\t")
+TARGET = 30  # n_clusters in benchmark-oracle.yaml
+
+# one row per pipeline: accuracy and cost are medians over its Leiden seeds, stability the mean
+# pairwise ARI between them
+g = runs.groupby("pipeline", sort=False)
+pipes = g.agg(pca=("pca", "first"), knn=("knn", "first"), cluster=("cluster", "first"), seeds=("seed", "nunique"),
+              accuracy=("ari_truth", "median"), acc_min=("ari_truth", "min"), acc_max=("ari_truth", "max"),
+              stability=("stability", "mean"), wall_s=("wall_s", "median"), cluster_s=("cluster_s", "median"),
+              peak_rss_mb=("peak_rss_mb", "max"), k_min=("clusters", "min"), k_max=("clusters", "max")).reset_index()
+
+
+def pareto(d, x, x_higher_is_better):
+    """Pipelines no other pipeline beats on both accuracy and x (at least as good on both, better on one)."""
+    a, v = d["accuracy"].to_numpy(), d[x].to_numpy() * (1 if x_higher_is_better else -1)
+    return np.array([not np.any((a >= a[i]) & (v >= v[i]) & ((a > a[i]) | (v > v[i]))) for i in range(len(d))])
+
+
+pipes["front_stability"] = pareto(pipes, "stability", True)
+pipes["front_cost"] = pareto(pipes, "wall_s", False)
+short = lambda m: m.split("_")[1]  # pc_scanpy -> scanpy  # noqa: E731
+pipes["name"] = [" > ".join(map(short, r)) for r in pipes[["pca", "knn", "cluster"]].to_numpy()]
+```
+
+```{python}
+Markdown(f"{len(runs)} clusterings from {len(pipes)} pipelines (PCA > kNN > Leiden), {int(pipes['seeds'].max())} Leiden seeds each; "
+         f"PCA and kNN at seed 0. Every Leiden searched the resolution giving {TARGET} clusters "
+         f"(found: {int(runs['clusters'].min())} to {int(runs['clusters'].max())}).")
+```
+
+- **Accuracy**: ARI against the celltype.l2 labels, median over seeds (whiskers: the seeds' range).
+- **Stability**: mean ARI between the clusterings of a pipeline's Leiden seeds.
+- **Cost**: wall time of one answer, PCA + kNN + Leiden search, median over seeds (Snakemake's record, cold start included).
+
+## Pareto fronts
+
+```{python}
+#| label: fronts
+#| fig-width: 12
+#| fig-height: 5.2
+COLOUR = dict(zip(["scanpy", "rapids", "brisc"], OMNICOL))  # by Leiden module
+MARKER = {"scanpy": "o", "rapids": "s", "brisc": "^"}       # by kNN module
+
+fig, axes = plt.subplots(1, 2, figsize=(12, 5.2), sharey=True)
+for ax, x, better, col, xlabel in [(axes[0], "stability", True, "front_stability", "stability (ARI between seeds) →  better"),
+                                   (axes[1], "wall_s", False, "front_cost", "better  ←  cost (wall seconds, log)")]:
+    f = pipes[pipes[col]].sort_values(x)
+    ax.step(f[x], f["accuracy"], where="post" if better else "pre", color=INK_2, lw=1, zorder=1)
+    for _, r in pipes.iterrows():
+        on = r[col]
+        ax.vlines(r[x], r["acc_min"], r["acc_max"], color=COLOUR[short(r["cluster"])], lw=1, alpha=0.5, zorder=2)
+        ax.scatter(r[x], r["accuracy"], s=70 if on else 36, marker=MARKER[short(r["knn"])], zorder=3,
+                   color=COLOUR[short(r["cluster"])], edgecolor=INK if on else "white", linewidth=1.2 if on else 0.6)
+        if on:
+            ax.annotate(r["name"], (r[x], r["accuracy"]), xytext=(6, 6), textcoords="offset points", fontsize=8, color=INK)
+    if not better:
+        ax.set_xscale("log")
+    ax.set_xlabel(xlabel)
+    ax.grid(color=GRID, lw=0.6)
+    ax.set_axisbelow(True)
+    for s in ("top", "right"):
+        ax.spines[s].set_visible(False)
+axes[0].set_ylabel("accuracy (ARI against labels) →  better")
+axes[0].set_title("accuracy vs stability", loc="left", fontsize=11)
+axes[1].set_title("accuracy vs cost", loc="left", fontsize=11)
+handles = ([plt.Line2D([], [], marker="o", ls="", color=c, label=f"Leiden: {m}") for m, c in COLOUR.items()]
+           + [plt.Line2D([], [], marker=k, ls="", color=INK_2, label=f"kNN: {m}") for m, k in MARKER.items()]
+           + [plt.Line2D([], [], marker="o", ls="", color="white", markeredgecolor=INK, label="on the front (labelled PCA > kNN > Leiden)")])
+fig.legend(handles=handles, loc="lower center", ncol=7, frameon=False, fontsize=8)
+fig.tight_layout(rect=(0, 0.05, 1, 1))
+plt.show()
+```
+
+```{python}
+def listing(col, x, asc):
+    f = pipes[pipes[col]].sort_values("accuracy", ascending=False)
+    return "; ".join(f"**{r['name']}** ({r['accuracy']:.3f}, {r[x]:.3g})" for _, r in f.iterrows())
+
+
+Markdown(f"- Accuracy vs stability front (accuracy, stability): {listing('front_stability', 'stability', False)}\n"
+         f"- Accuracy vs cost front (accuracy, seconds): {listing('front_cost', 'wall_s', True)}")
+```
+
+## Every pipeline
+
+```{python}
+t = pipes.sort_values("accuracy", ascending=False)
+t = pd.DataFrame({
+    "PCA > kNN > Leiden": t["name"], "accuracy": t["accuracy"].map("{:.3f}".format),
+    "seed range": [f"{a:.3f} to {b:.3f}" for a, b in zip(t["acc_min"], t["acc_max"])],
+    "stability": t["stability"].map("{:.3f}".format), "wall s": t["wall_s"].map("{:.0f}".format),
+    "of which Leiden s": t["cluster_s"].map("{:.0f}".format), "peak RSS MB": t["peak_rss_mb"].map("{:.0f}".format),
+    "clusters": [f"{a}" if a == b else f"{a} to {b}" for a, b in zip(t["k_min"], t["k_max"])],
+    "front: stability": t["front_stability"].map({True: "yes", False: ""}),
+    "front: cost": t["front_cost"].map({True: "yes", False: ""}),
+})
+Markdown(t.to_markdown(index=False))
+```
+
+Peak memory is a lower bound for long jobs (Snakemake samples sparsely) and counts host memory only, so it is listed but not used as the cost.

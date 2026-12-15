@@ -6,3 +6,5 @@ phase2_files/
 
 /.quarto/
 **/*.quarto_ipynb
+oracle.html
+oracle_files/

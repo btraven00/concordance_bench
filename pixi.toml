@@ -41,6 +41,7 @@ filters = "python scripts/make_filters.py"   # Phase 2 slice filters from benchm
 phase2 = "python analysis/phase2.py --from_out out-phase2 --output_dir results/phase2"   # Phase 2 tables (TSVs): add replicate folders after out-phase2
 report2 = { cmd = "quarto render report/phase2.qmd --output-dir ../results/phase2", env = { PHASE2_RESULTS = "$PIXI_PROJECT_ROOT/results/phase2" } }   # Phase 2 report (HTML)
 dry = "ob run benchmark.yaml --dry"
+report-oracle = "quarto render report/oracle.qmd --output-dir ../results/oracle"   # oracle slice (benchmark-oracle.yaml): Pareto fronts from out-oracle's results.tsv, or $ORACLE_RESULTS
 report = "python analysis/report.py --from_out out --output_dir results/report"
 # Re-generate envs/<env>.yml from pixi.lock (see "Module environments" below). Run after `pixi lock`.
 lock-envs = "python scripts/export_envs.py"   # envs/<env>.yml from pixi.lock, pinned (what `pixi workspace export conda-environment --from-lock-file` writes, on any pixi)

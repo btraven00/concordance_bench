@@ -3,3 +3,4 @@
 entrypoints:
   hao_input: modules/hao_input.py
   dataset_input: modules/dataset_input.py   # Phase 2: any labelled .h5ad -> nested, label-stratified subsample
+  gather_results: modules/gather_results.py   # oracle slice: every clustering in one dataframe
