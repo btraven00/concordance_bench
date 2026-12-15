@@ -61,7 +61,11 @@ _FOUND = re.compile(r"resolution (\S+) gives \d+ clusters .*?, (\d+) ")
 
 def search_of(node_dir):
     """(resolution, probes) from the cluster-with-oracle job's log, out/.logs/<rule>.log: the rule
-    is the node's path with every non-word character as _. (nan, nan) without a log or the line."""
+    is the node's path with every non-word character as _. (nan, nan) without a log or the line.
+    The -prof entrypoints run under denet, which drops the module's output: they write oracle.json."""
+    if (node_dir / "oracle.json").exists():
+        o = json.loads((node_dir / "oracle.json").read_text())
+        return float(o["resolution"]), int(o["probes"])
     root = next((d for d in node_dir.parents if (d / "Snakefile").exists()), None)
     log = root / ".logs" / (re.sub(r"\W", "_", str(node_dir.relative_to(root))) + ".log") if root else None
     m = _FOUND.findall(log.read_text(errors="replace")) if log and log.exists() else []

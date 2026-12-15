@@ -121,7 +121,9 @@ stages:
           - {n_neighbors: 15, connectivities: [native, umap, snn], random_seed: [0, 1, 2]}
 
   # omni-scrna modules, not the forks: the forks have no cluster-with-oracle entrypoint.
-  # No -prof entrypoint there either, so this stage's cost is Snakemake's performance.txt.
+  # Branch cluster-with-oracle-prof = the --n_clusters commit + the entrypoint under denet
+  # (the found resolution then goes to oracle.json: denet drops the module's output), and in
+  # brisc the self-loops dropped (its Leiden returns singletons on the snn graphs otherwise).
   - id: cluster
     inputs: [neighbors_h5]
     outputs:
@@ -131,7 +133,7 @@ stages:
       - id: cl_scanpy_oracle
         name: "scanpy Leiden (igraph) at 30 clusters"
         software_environment: scanpy_oracle
-        repository: {url: https://github.com/omni-scrna/scanpy, commit: "73f8da2", entrypoint: cluster-with-oracle}
+        repository: {url: https://github.com/omni-scrna/scanpy, commit: "bc54c40", entrypoint: cluster-with-oracle-prof}
         parameters:
           - {flavor: igraph, n_clusters: 30, random_seed: [0, 1, 2, 3, 4]}
       - id: cl_rapids_oracle
@@ -139,13 +141,13 @@ stages:
         software_environment: rapids
         requires_capabilities: [gpu]
         resources: {cores: 8, mem_mb: 8000}
-        repository: {url: https://github.com/omni-scrna/rapids-singlecell, commit: "b0fc2fd", entrypoint: cluster-with-oracle}
+        repository: {url: https://github.com/omni-scrna/rapids-singlecell, commit: "d7b3706", entrypoint: cluster-with-oracle-prof}
         parameters:
           - {method: rapids-leiden, n_clusters: 30, random_seed: [0, 1, 2, 3, 4]}
       - id: cl_brisc_oracle
         name: "brisc Leiden at 30 clusters"
         software_environment: brisc
-        repository: {url: https://github.com/omni-scrna/brisc, commit: "0908848", entrypoint: cluster-with-oracle}
+        repository: {url: https://github.com/omni-scrna/brisc, commit: "8908e68", entrypoint: cluster-with-oracle-prof}
         parameters:
           - {n_clusters: 30, random_seed: [0, 1, 2, 3, 4]}
 
